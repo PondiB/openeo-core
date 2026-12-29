@@ -100,7 +100,9 @@ class LightTAE(nn.Module):
 
         self.input_proj = nn.Linear(1, d_model)
 
-        self.pos_enc = nn.Parameter(torch.randn(1, n_features, d_model) * 0.02)
+        # Mean pooling ignores order, so this encoding is all that tells the
+        # features apart.  It must not start out tiny next to the projection.
+        self.pos_enc = nn.Parameter(torch.randn(1, n_features, d_model))
 
         self.layers = nn.ModuleList(
             [_LightAttentionLayer(d_model, n_heads, dropout) for _ in range(n_layers)]
