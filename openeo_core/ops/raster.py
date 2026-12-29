@@ -9,6 +9,7 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from openeo_core._temporal import parse_temporal_extent
 from openeo_core.exceptions import (
     BandExists,
     DimensionAmbiguous,
@@ -168,12 +169,34 @@ def filter_bbox(
 def filter_temporal(
     data: RasterCube,
     *,
-    extent: tuple[str, str],
+    extent: tuple[str | None, str | None],
     t_dim: str = "time",
 ) -> RasterCube:
-    """Filter a raster cube to a temporal interval ``[start, end]``."""
+    """Filter a raster cube to the left-closed interval ``[start, end)``.
+
+    The end is **excluded**, so ``("2023-01-01", "2023-02-01")`` selects all
+    of January.  Use ``None`` for an unbounded side.
+
+    Raises
+    ------
+    TemporalExtentEmpty
+        If the end is not later than the start.
+    """
+    index = data.indexes[t_dim]
+    if isinstance(index, pd.DatetimeIndex):
+        start, end = parse_temporal_extent(extent)
+        keep = np.ones(len(index), dtype=bool)
+        if start is not None:
+            keep &= index >= start
+        if end is not None:
+            keep &= index < end
+        return data.isel({t_dim: keep})
+
+    # Other labels, e.g. the period strings written by aggregate_temporal
     start, end = extent
-    return data.sel({t_dim: slice(start, end)})
+    first = None if start is None else index.get_slice_bound(start, side="left")
+    stop = None if end is None else index.get_slice_bound(end, side="left")
+    return data.isel({t_dim: slice(first, stop)})
 
 
 # ---------------------------------------------------------------------------
@@ -234,6 +257,12 @@ def aggregate_spatial(
     if geometries is None:
         return getattr(data, reducer)(dim=[x_dim, y_dim])
 
+    supported = ("mean", "sum", "min", "max", "median")
+    if reducer not in supported:
+        raise ValueError(
+            f"Unknown reducer {reducer!r}. Choose from: {', '.join(supported)}"
+        )
+
     # Load geometries
     if isinstance(geometries, (str, Path)):
         gdf = gpd.read_file(geometries)
@@ -286,13 +315,11 @@ def aggregate_spatial(
         if extra_cols is not None:
             extra_cols = extra_cols.iloc[hit_idx]
 
-    # xvec.zonal_stats: stats="mean"|"median"|"sum"|"min"|"max"
-    stats = reducer if reducer in ("mean", "median", "sum", "min", "max") else "mean"
     zonal = data.xvec.zonal_stats(
         geoms,
         x_coords=x_dim,
         y_coords=y_dim,
-        stats=stats,
+        stats=reducer,
     )
     # Only trigger eager computation when zonal is chunked (e.g., dask-backed).
     if getattr(zonal, "chunks", None):

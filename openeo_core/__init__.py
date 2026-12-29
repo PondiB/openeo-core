@@ -14,6 +14,7 @@ from openeo_core.exceptions import (
     KernelDimensionsUneven,
     NirBandAmbiguous,
     RedBandAmbiguous,
+    TemporalExtentEmpty,
     UnitMismatch,
 )
 from openeo_core.types import Cube, RasterCube, VectorCube
@@ -36,6 +37,7 @@ __all__ = [
     "KernelDimensionsUneven",
     "NirBandAmbiguous",
     "RedBandAmbiguous",
+    "TemporalExtentEmpty",
     "UnitMismatch",
 ]
 

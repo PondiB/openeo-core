@@ -25,6 +25,10 @@ class ArrayNotLabeled(Exception):
     """A label was requested from an array that is not labeled."""
 
 
+class TemporalExtentEmpty(Exception):
+    """The temporal extent is empty because its end is not later than its start."""
+
+
 class UnitMismatch(Exception):
     """The unit of the spatial reference system does not match the expected unit."""
 

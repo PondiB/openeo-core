@@ -128,7 +128,7 @@ class TestFilterBbox:
 class TestFilterTemporal:
     def test_filter_temporal(self):
         cube = _make_raster()
-        result = filter_temporal(cube, extent=("2023-01-01", "2023-01-31"))
+        result = filter_temporal(cube, extent=("2023-01-01", "2023-02-01"))
         assert result.sizes["time"] == 1
 
 

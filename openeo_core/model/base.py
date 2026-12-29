@@ -635,7 +635,7 @@ def ml_predict(
         result_arr = da_mod.map_blocks(
             _predict_block,
             raw,
-            dtype=np.float64,
+            dtype=_prediction_dtype(model._estimator),
             drop_axis=1,
         )
         result_da = xr.DataArray(result_arr, dims=["samples"])
@@ -776,10 +776,14 @@ def load_stac_ml(
         base = Path(uri).parent if not uri.startswith(("http://", "https://")) else Path(".")
         model_href = str(base / model_href)
 
+    framework = properties.get("mlm:framework", "")
+    if framework == "XGBoost":
+        from openeo_core.model.xgboost_backend import import_xgboost
+        import_xgboost()  # unpickling imports it, so apply the safe load order
+
     estimator = joblib.load(model_href)
 
     # -- Determine backend from framework --
-    framework = properties.get("mlm:framework", "")
     backend_map = {
         "scikit-learn": "sklearn",
         "XGBoost": "xgboost",
@@ -952,6 +956,15 @@ class Model:
 # =====================================================================
 
 
+def _prediction_dtype(estimator: Any) -> np.dtype:
+    """Dtype of an estimator's predictions: its labels' dtype, else float64."""
+    for attr in ("classes_", "_classes"):
+        classes = getattr(estimator, attr, None)
+        if isinstance(classes, np.ndarray):
+            return classes.dtype
+    return np.dtype(np.float64)
+
+
 def _align_features_to_training(
     stacked: xr.DataArray,
     data: xr.DataArray,
@@ -1032,8 +1045,8 @@ def _sklearn_version() -> str | None:
 
 def _xgboost_version() -> str | None:
     try:
-        import xgboost
-        return xgboost.__version__
+        from openeo_core.model.xgboost_backend import import_xgboost
+        return import_xgboost().__version__
     except Exception:
         return None
 

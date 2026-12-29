@@ -61,15 +61,16 @@ class DefaultStacLoader:
 
         # Filter by temporal extent if provided
         if temporal_extent is not None:
-            import dateutil.parser
+            from openeo_core._temporal import parse_temporal_extent, to_utc_naive
 
-            t_start = dateutil.parser.isoparse(temporal_extent[0])
-            t_end = dateutil.parser.isoparse(temporal_extent[1])
+            # Left-closed interval: the end is excluded, as in the openEO spec.
+            t_start, t_end = parse_temporal_extent(temporal_extent)
             items = [
                 it
                 for it in items
                 if it.datetime is not None
-                and t_start <= it.datetime <= t_end
+                and (t_start is None or to_utc_naive(it.datetime) >= t_start)
+                and (t_end is None or to_utc_naive(it.datetime) < t_end)
             ]
 
         if len(items) == 0:
