@@ -181,6 +181,22 @@ def filter_temporal(
 # ---------------------------------------------------------------------------
 
 
+def band_time_labels(bands: Any, times: Any) -> list[str]:
+    """Return unique ``<band>_<time>`` feature names, with time varying fastest.
+
+    Times are shortened to ``YYYY-MM`` or ``YYYY-MM-DD`` when that still
+    tells them apart.  Repeated timestamps get a positional suffix.
+    """
+    full = [str(t) for t in times]
+    for length in (7, 10, None):
+        names = [t[:length] for t in full]
+        if len(set(names)) == len(names):
+            break
+    else:
+        names = [f"{t}_{i}" for i, t in enumerate(full)]
+    return [f"{b}_{t}" for b in bands for t in names]
+
+
 def aggregate_spatial(
     data: RasterCube,
     geometries: Any,
@@ -285,15 +301,16 @@ def aggregate_spatial(
     # Flatten to (geometry, features) for ML: collapse time and bands into columns
     non_geom_dims = [d for d in zonal.dims if d != "geometry"]
     if len(non_geom_dims) > 1:
+        # Vary time fastest, matching how ml_predict stacks ["bands", <time>].
+        if set(non_geom_dims) == {bands_dim, t_dim}:
+            non_geom_dims = [bands_dim, t_dim]
         stacked = zonal.stack(_flat=tuple(non_geom_dims), create_index=False).transpose(
             "geometry", "_flat"
         )
         if bands_dim in zonal.dims and t_dim in zonal.dims:
-            labels = [
-                f"{b}_{str(t)[:7]}"
-                for t in zonal.coords[t_dim].values
-                for b in zonal.coords[bands_dim].values
-            ]
+            labels = band_time_labels(
+                zonal.coords[bands_dim].values, zonal.coords[t_dim].values
+            )
         elif bands_dim in zonal.dims:
             labels = list(zonal.coords[bands_dim].values)
         else:
@@ -1352,29 +1369,32 @@ def _align_mask_spatially(
 ) -> RasterCube:
     """Resample *mask_cube* spatial dims to match *data* where they differ.
 
-    Uses nearest-neighbour selection so the mask value type (including
-    boolean) is preserved without any arithmetic interpolation.
+    Each data pixel takes the value of the mask cell that contains its
+    centre.  Pixels outside the mask's extent are left unmasked.
     """
-    interp_kwargs: dict[str, Any] = {}
     for dim in (x_dim, y_dim):
         if dim not in mask_cube.dims or dim not in data.dims:
             continue
         mask_coords = mask_cube.coords[dim].values
         data_coords = data.coords[dim].values
-        if not np.array_equal(mask_coords, data_coords):
-            interp_kwargs[dim] = data.coords[dim]
+        if np.array_equal(mask_coords, data_coords):
+            continue
+        # A single-cell mask has no spacing of its own; assume the data's.
+        spacing = _pixel_size(mask_coords if len(mask_coords) > 1 else data_coords)
+        mask_cube = mask_cube.sortby(dim).reindex(
+            {dim: data_coords},
+            method="nearest",
+            tolerance=abs(spacing) / 2 * (1 + 1e-6),
+            fill_value=False if mask_cube.dtype == bool else 0,
+        )
+    return mask_cube
 
-    if not interp_kwargs:
-        return mask_cube
 
-    # Cast bool masks to float before interpolation (interp requires numeric
-    # dtype), then restore the original dtype afterwards.
-    is_bool = np.issubdtype(mask_cube.dtype, np.bool_)
-    work = mask_cube.astype(float) if is_bool else mask_cube
-    result = work.interp(**interp_kwargs, method="nearest")
-    if is_bool:
-        result = result.astype(bool)
-    return result
+def _pixel_size(coords: np.ndarray) -> float:
+    """Signed spacing of regularly spaced pixel centres (1 for a single pixel)."""
+    if len(coords) < 2:
+        return 1.0
+    return float(coords[-1] - coords[0]) / (len(coords) - 1)
 
 
 # ---------------------------------------------------------------------------
@@ -1421,7 +1441,7 @@ def mask_polygon(
         If the spatial dimensions are missing.
     """
     from rasterio.features import geometry_mask
-    from rasterio.transform import from_bounds
+    from rasterio.transform import Affine
     from shapely.geometry import shape
 
     for dim in (y_dim, x_dim):
@@ -1440,16 +1460,13 @@ def mask_polygon(
     y_coords = data.coords[y_dim].values
     nx, ny = len(x_coords), len(y_coords)
 
-    x_min, x_max = float(x_coords.min()), float(x_coords.max())
-    y_min, y_max = float(y_coords.min()), float(y_coords.max())
-
-    # Determine pixel ordering: rasterio expects the transform to go
-    # from top-left, but the y-axis may be ascending or descending.
-    y_ascending = y_coords[0] < y_coords[-1]
-    if y_ascending:
-        transform = from_bounds(x_min, y_min, x_max, y_max, nx, ny)
-    else:
-        transform = from_bounds(x_min, y_max, x_max, y_min, nx, ny)
+    # Coordinates are pixel centres, so the grid starts half a pixel earlier.
+    # Signed pixel sizes keep mask rows/columns in the data's own order.
+    dx, dy = _pixel_size(x_coords), _pixel_size(y_coords)
+    transform = Affine(
+        dx, 0.0, float(x_coords[0]) - dx / 2,
+        0.0, dy, float(y_coords[0]) - dy / 2,
+    )
 
     # geometry_mask returns True where pixels are OUTSIDE the geometries.
     outside_mask = geometry_mask(
@@ -1458,8 +1475,6 @@ def mask_polygon(
         transform=transform,
         invert=False,
     )
-    if y_ascending:
-        outside_mask = outside_mask[::-1, :]
 
     outside_da = xr.DataArray(
         outside_mask,
