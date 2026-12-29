@@ -257,22 +257,7 @@ class TorchClassifierWrapper:
             seed=self.seed,
             device=self.device,
         )
-        if self._module is not None:
-            import torch
-            import io
-
-            buf = io.BytesIO()
-            torch.save(self._module.state_dict(), buf)
-            buf.seek(0)
-
-            new._module = self._module_factory(
-                n_features=next(iter(self._module.parameters())).shape[-1]
-                if any(True for _ in self._module.parameters())
-                else 1,
-                n_classes=len(self._classes) if self._classes is not None else 2,
-                **self._module_kwargs,
-            )
-            new._module.load_state_dict(torch.load(buf, weights_only=True))
+        new._module = copy.deepcopy(self._module, memo)
         new._classes = self._classes.copy() if self._classes is not None else None
         return new
 

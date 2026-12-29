@@ -204,10 +204,10 @@ class DataCube:
     def filter_temporal(
         self,
         *,
-        extent: tuple[str, str],
+        extent: tuple[str | None, str | None],
         t_dim: str = "time",
     ) -> "DataCube":
-        """Filter a raster cube to a temporal interval."""
+        """Filter a raster cube to ``[start, end)``; the end is excluded."""
         self._assert_raster("filter_temporal")
         from openeo_core.ops.raster import filter_temporal as _ft
 

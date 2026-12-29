@@ -7,7 +7,48 @@ This module is **internal**.  Users should use the openEO process functions
 
 from __future__ import annotations
 
+import importlib.util
+import sys
 from typing import Any
+
+import numpy as np
+import pandas as pd
+
+
+def import_xgboost() -> Any:
+    """Import xgboost, loading PyTorch first on macOS when it is installed.
+
+    The two wheels use separate copies of the OpenMP runtime there, and
+    PyTorch deadlocks if XGBoost's copy was loaded first.
+    """
+    if sys.platform == "darwin" and importlib.util.find_spec("torch") is not None:
+        import torch  # noqa: F401
+    import xgboost
+
+    return xgboost
+
+
+class LabelEncodedXGBClassifier:
+    """``XGBClassifier`` that accepts any class labels.
+
+    XGBoost itself only accepts the integers ``0..n_classes-1``.
+    """
+
+    def __init__(self, **params: Any) -> None:
+        self.classifier = import_xgboost().XGBClassifier(**params)
+        self.classes_: np.ndarray | None = None
+
+    def fit(self, X: np.ndarray, y: np.ndarray) -> "LabelEncodedXGBClassifier":
+        if pd.isna(y).any():
+            raise ValueError("The target contains missing labels.")
+        self.classes_, encoded = np.unique(y, return_inverse=True)
+        self.classifier.fit(X, encoded)
+        return self
+
+    def predict(self, X: np.ndarray) -> np.ndarray:
+        if self.classes_ is None:
+            raise RuntimeError("Model has not been fitted.")
+        return self.classes_[self.classifier.predict(X).astype(int)]
 
 
 def build_xgboost_estimator(
@@ -39,8 +80,6 @@ def build_xgboost_estimator(
     seed
         Random seed (maps to ``random_state``).
     """
-    import xgboost as xgb
-
     common: dict[str, Any] = {
         "learning_rate": learning_rate,
         "max_depth": max_depth,
@@ -51,8 +90,8 @@ def build_xgboost_estimator(
     }
 
     if task == "classification":
-        return xgb.XGBClassifier(**common)
+        return LabelEncodedXGBClassifier(**common)
     elif task == "regression":
-        return xgb.XGBRegressor(**common)
+        return import_xgboost().XGBRegressor(**common)
     else:
         raise ValueError(f"Unknown task {task!r}")

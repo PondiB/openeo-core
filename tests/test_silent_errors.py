@@ -148,3 +148,9 @@ def test_predict_sees_features_in_training_order(dimension, dask):
     if dask:
         cube = cube.chunk({"time": 1, "latitude": 4})
     assert ml_predict(cube, trained).compute().shape == (1, 8, 8)
+
+
+def test_aggregate_spatial_rejects_unknown_reducer():
+    cube = _cube(pd.date_range("2023-01-01", periods=2, freq="MS"))
+    with pytest.raises(ValueError, match="std"):
+        aggregate_spatial(cube, GEOMS, reducer="std")

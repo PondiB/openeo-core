@@ -54,7 +54,7 @@ class TestDataCubeRaster:
 
     def test_filter_temporal_fluent(self):
         cube = DataCube(_make_raster_da())
-        result = cube.filter_temporal(extent=("2023-01-01", "2023-01-31"))
+        result = cube.filter_temporal(extent=("2023-01-01", "2023-02-01"))
         assert result.data.sizes["time"] == 1
 
     def test_apply_fluent(self):
@@ -95,7 +95,7 @@ class TestDataCubeRaster:
         cube = DataCube(_make_raster_da())
         result = (
             cube.filter_bbox(west=10, south=50, east=10.5, north=50.5)
-            .filter_temporal(extent=("2023-01-01", "2023-01-31"))
+            .filter_temporal(extent=("2023-01-01", "2023-02-01"))
             .ndvi()
         )
         assert result.is_raster
