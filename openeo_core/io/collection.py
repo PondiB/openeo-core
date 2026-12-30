@@ -16,11 +16,13 @@ import warnings
 from abc import ABC
 from typing import Any, Protocol, runtime_checkable
 
+import geopandas as gpd
 import xarray as xr
 import planetary_computer
 import pystac_client
 import stackstac
 
+from openeo_core._spatial import items_intersecting, mask_outside, parse_polygons
 from openeo_core._temporal import parse_temporal_extent, to_utc_naive
 from openeo_core.exceptions import NoDataAvailable
 
@@ -37,7 +39,7 @@ class CollectionLoader(Protocol):
         self,
         collection_id: str,
         *,
-        spatial_extent: dict | None = None,
+        spatial_extent: dict | gpd.GeoDataFrame | gpd.GeoSeries | None = None,
         temporal_extent: tuple[str | None, str | None] | None = None,
         bands: list[str] | None = None,
         properties: dict | None = None,
@@ -91,7 +93,7 @@ class BaseCollectionLoader(ABC):
         self,
         collection_id: str,
         *,
-        spatial_extent: dict | None = None,
+        spatial_extent: dict | gpd.GeoDataFrame | gpd.GeoSeries | None = None,
         temporal_extent: tuple[str | None, str | None] | None = None,
         bands: list[str] | None = None,
         properties: dict | None = None,
@@ -103,10 +105,14 @@ class BaseCollectionLoader(ABC):
         ----------
         collection_id : str
             STAC collection identifier (e.g. ``"sentinel-2-l2a"``).
-        spatial_extent : dict | None
+        spatial_extent : dict | GeoDataFrame | GeoSeries | None
             Bounding box as ``{west, south, east, north}``.  May include
             an optional ``crs`` key (EPSG code as int, or WKT2 string).
             Defaults to ``4326`` (WGS 84) when omitted.
+
+            Alternatively polygons, as GeoJSON or a vector cube.  The result
+            covers their bounding box in the collection's own CRS, and pixels
+            whose centre is outside all polygons are set to no-data.
         temporal_extent : tuple[str, str] | None
             Left-closed interval ``(start, end)`` of ISO-8601 strings: the
             start is included, the end is excluded.  Either may be ``None``
@@ -133,6 +139,9 @@ class BaseCollectionLoader(ABC):
         if temporal_extent is not None:
             start, end = parse_temporal_extent(temporal_extent)
         max_items = kwargs.pop("max_items", 100)
+        polygons = parse_polygons(spatial_extent)
+        if polygons is not None:
+            spatial_extent = None  # below, this means a bounding box
 
         catalog = self._open_catalog()
 
@@ -163,6 +172,9 @@ class BaseCollectionLoader(ABC):
             else:
                 search_kwargs["bbox"] = _reproject_bbox(bbox_coords, extent_crs, 4326)
 
+        if polygons is not None:
+            search_kwargs["bbox"] = polygons.to_crs(4326).total_bounds.tolist()
+
         if start is not None or end is not None:
             # Full timestamps, because pystac-client expands a bare end date
             # to the end of that day.
@@ -188,6 +200,9 @@ class BaseCollectionLoader(ABC):
         if end is not None:
             items = [item for item in items if _item_start(item) < end]
 
+        if polygons is not None:
+            items = items_intersecting(items, polygons)
+
         if len(items) == 0:
             raise NoDataAvailable(
                 f"No items found for collection {collection_id!r} with the "
@@ -195,7 +210,8 @@ class BaseCollectionLoader(ABC):
             )
 
         # Build lazy DataArray via stackstac
-        stack_kwargs: dict[str, Any] = {}
+        # The library treats coordinates as pixel centres.
+        stack_kwargs: dict[str, Any] = {"xy_coords": "center"}
         if bands is not None:
             stack_kwargs["assets"] = _resolve_band_assets_for_stackstac(
                 items[0], bands
@@ -223,8 +239,14 @@ class BaseCollectionLoader(ABC):
                 stack_kwargs.setdefault("bounds", bbox_coords)
 
         stack_kwargs.update(kwargs)
+        if polygons is not None:
+            polygons = polygons.to_crs(stack_kwargs["epsg"])
+            if "bounds_latlon" not in kwargs:
+                stack_kwargs.setdefault("bounds", polygons.total_bounds.tolist())
 
         da: xr.DataArray = stackstac.stack(items, **stack_kwargs)
+        if polygons is not None:
+            da = mask_outside(da, polygons, stack_kwargs.get("fill_value", float("nan")))
 
         # stackstac labels the band dimension with STAC asset ids (e.g. B04);
         # restore the caller's names (e.g. red, nir) for downstream NDVI etc.
@@ -321,7 +343,7 @@ _default = MicrosoftPlanetaryComputerLoader()
 def load_collection(
     collection_id: str,
     *,
-    spatial_extent: dict | None = None,
+    spatial_extent: dict | gpd.GeoDataFrame | gpd.GeoSeries | None = None,
     temporal_extent: tuple[str | None, str | None] | None = None,
     bands: list[str] | None = None,
     properties: dict | None = None,

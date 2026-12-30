@@ -21,6 +21,11 @@ import xarray as xr
 from openeo_core.types import Cube
 
 
+def _unwrap(value: Any) -> Any:
+    """Return the data of a DataCube, and anything else unchanged."""
+    return value._data if isinstance(value, DataCube) else value
+
+
 class DataCube:
     """Immutable wrapper around a raster or vector data cube.
 
@@ -64,7 +69,7 @@ class DataCube:
         collection_id: str,
         *,
         adapter: Any | None = None,
-        spatial_extent: dict | None = None,
+        spatial_extent: Any | None = None,
         temporal_extent: tuple[str, str] | None = None,
         bands: list[str] | None = None,
         properties: dict | None = None,
@@ -79,10 +84,12 @@ class DataCube:
         adapter : CollectionLoader | None
             Custom loader.  Uses the default Microsoft Planetary Computer adapter
             when ``None``.
-        spatial_extent : dict | None
+        spatial_extent : dict | GeoDataFrame | DataCube | None
             Bounding box ``{west, south, east, north}``.  May include an
             optional ``crs`` key (EPSG code as int, or WKT2 string;
-            defaults to ``4326``).
+            defaults to ``4326``).  Or polygons, as GeoJSON or a vector cube
+            (e.g. from :meth:`load_geojson`): pixels whose centre is outside
+            all polygons are set to no-data.
         temporal_extent : tuple[str, str] | None
             Left-closed interval ``(start, end)`` in ISO-8601; the end is
             excluded.  Either may be ``None`` for an open interval.
@@ -95,7 +102,7 @@ class DataCube:
 
         da = _load(
             collection_id,
-            spatial_extent=spatial_extent,
+            spatial_extent=_unwrap(spatial_extent),
             temporal_extent=temporal_extent,
             bands=bands,
             properties=properties,
@@ -111,7 +118,7 @@ class DataCube:
         *,
         adapter: Any | None = None,
         assets: list[str] | None = None,
-        spatial_extent: dict | None = None,
+        spatial_extent: Any | None = None,
         temporal_extent: tuple[str, str] | None = None,
         **kwargs: Any,
     ) -> "DataCube":
@@ -123,13 +130,15 @@ class DataCube:
             URL, file path, or inline STAC JSON dict.
         adapter : StacLoader | None
             Custom STAC loader.
+        spatial_extent : dict | GeoDataFrame | DataCube | None
+            Bounding box or polygons, as in :meth:`load_collection`.
         """
         from openeo_core.io.stac import load_stac as _load
 
         result = _load(
             source,
             assets=assets,
-            spatial_extent=spatial_extent,
+            spatial_extent=_unwrap(spatial_extent),
             temporal_extent=temporal_extent,
             adapter=adapter,
             **kwargs,
