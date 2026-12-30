@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import copy
 import logging
+import warnings
 from typing import Any
 
 import numpy as np
@@ -161,6 +162,19 @@ class TorchClassifierWrapper:
         if self.seed is not None:
             torch.manual_seed(self.seed)
             np.random.seed(self.seed)
+
+        # A single NaN would propagate through the loss into every weight.
+        finite = np.isfinite(X).all(axis=1)
+        if not finite.all():
+            if not finite.any():
+                raise ValueError("No training sample has only finite feature values.")
+            warnings.warn(
+                f"Ignoring {int((~finite).sum())} of {len(X)} training samples "
+                "with missing or infinite feature values.",
+                UserWarning,
+                stacklevel=2,
+            )
+            X, y = X[finite], y[finite]
 
         self._classes = np.unique(y)
         n_classes = len(self._classes)
