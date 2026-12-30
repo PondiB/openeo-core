@@ -233,7 +233,8 @@ def aggregate_spatial(
     """Aggregate raster values over spatial geometries.
 
     When *geometries* is provided, computes zonal statistics (one value per
-    geometry per band) and returns a GeoDataFrame (vector cube).
+    geometry per band) and returns a GeoDataFrame (vector cube). A pixel counts
+    towards every geometry that contains its centre, so geometries may overlap.
 
     When *geometries* is ``None``, applies the reducer over the full spatial
     extent and returns a scalar DataArray.
@@ -276,7 +277,7 @@ def aggregate_spatial(
             else None
         )
 
-    import xvec  # noqa: F401
+    import rioxarray  # noqa: F401  (registers the .rio accessor)
 
     # Align CRS: geometries must match raster CRS for zonal_stats
     data_crs = None
@@ -305,7 +306,7 @@ def aggregate_spatial(
         y_max = float(data.coords[y_dim].max())
         from shapely.geometry import box
         raster_box = box(x_min, y_min, x_max, y_max)
-        hit_idx = geoms.sindex.query(raster_box, predicate="intersects")
+        hit_idx = np.sort(geoms.sindex.query(raster_box, predicate="intersects"))
         if len(hit_idx) == 0:
             raise ValueError(
                 "No training geometries intersect the raster extent. "
@@ -315,57 +316,102 @@ def aggregate_spatial(
         if extra_cols is not None:
             extra_cols = extra_cols.iloc[hit_idx]
 
-    zonal = data.xvec.zonal_stats(
-        geoms,
-        x_coords=x_dim,
-        y_coords=y_dim,
-        stats=reducer,
-    )
+    zonal = _zonal_stats(data, geoms, reducer, x_dim=x_dim, y_dim=y_dim)
     # Only trigger eager computation when zonal is chunked (e.g., dask-backed).
     if getattr(zonal, "chunks", None):
         zonal = zonal.compute()
 
-    # Flatten to (geometry, features) for ML: collapse time and bands into columns
-    non_geom_dims = [d for d in zonal.dims if d != "geometry"]
-    if len(non_geom_dims) > 1:
-        # Vary time fastest, matching how ml_predict stacks ["bands", <time>].
-        if set(non_geom_dims) == {bands_dim, t_dim}:
-            non_geom_dims = [bands_dim, t_dim]
-        stacked = zonal.stack(_flat=tuple(non_geom_dims), create_index=False).transpose(
-            "geometry", "_flat"
+    # Flatten to one row per geometry for ML: collapse time and bands into columns
+    feature_dims = [d for d in zonal.dims if d != "geometry"]
+    # Vary time fastest, matching how ml_predict stacks ["bands", <time>].
+    if set(feature_dims) == {bands_dim, t_dim}:
+        feature_dims = [bands_dim, t_dim]
+        labels = band_time_labels(
+            zonal.coords[bands_dim].values, zonal.coords[t_dim].values
         )
-        if bands_dim in zonal.dims and t_dim in zonal.dims:
-            labels = band_time_labels(
-                zonal.coords[bands_dim].values, zonal.coords[t_dim].values
-            )
-        elif bands_dim in zonal.dims:
-            labels = list(zonal.coords[bands_dim].values)
-        else:
-            labels = [str(i) for i in range(stacked.sizes["_flat"])]
-        geom_index = stacked.coords["geometry"].values
-        wide = pd.DataFrame(stacked.values, index=geom_index, columns=labels)
+    elif len(feature_dims) == 1 and feature_dims[0] in zonal.coords:
+        values = zonal.coords[feature_dims[0]].values
+        labels = list(values) if feature_dims[0] == bands_dim else [str(v) for v in values]
+    elif not feature_dims:
+        labels = [zonal.name if zonal.name is not None else "value"]
     else:
-        # For 0 or 1 non-geometry dimensions, `to_dataframe()` may produce an index
-        # that includes the non-geometry dimension (e.g. MultiIndex (geometry, bands)).
-        # Extract the actual geometry objects from the index into a column and use that
-        # as the GeoDataFrame geometry.
-        wide = zonal.to_dataframe()
-        # If geometry is stored as an index level, move it to a column.
-        if isinstance(wide.index, pd.MultiIndex) and "geometry" in wide.index.names:
-            wide = wide.reset_index("geometry")
-        if "geometry" in wide.columns:
-            # Use the geometry column values as the geometry array
-            geom_index = wide["geometry"].values
-            # Drop the geometry column from attributes and reset remaining index
-            wide = wide.drop(columns=["geometry"]).reset_index(drop=True)
-        else:
-            # Fallback: use geometries from the input GeoDataFrame, aligned by row
-            geom_index = geoms.geometry.values
-    gdf_out = gpd.GeoDataFrame(wide, geometry=geom_index, crs=geoms.crs)
+        labels = [
+            str(i) for i in range(int(np.prod([zonal.sizes[d] for d in feature_dims])))
+        ]
+    values = zonal.transpose("geometry", *feature_dims).values
+    wide = pd.DataFrame(
+        values.reshape(len(geoms), len(labels)), index=geoms.values, columns=labels
+    )
+    gdf_out = gpd.GeoDataFrame(wide, geometry=geoms.values, crs=geoms.crs)
     if extra_cols is not None and len(extra_cols.columns) > 0:
         for c in extra_cols.columns:
             gdf_out[c] = extra_cols[c].values
     return gdf_out
+
+
+def _zonal_stats(
+    data: xr.DataArray, geoms: Any, reducer: str, *, x_dim: str, y_dim: str
+) -> xr.DataArray:
+    """Reduce the pixels of each geometry to one value along ``"geometry"``.
+
+    A pixel belongs to every geometry that contains its centre. Geometries
+    that share pixels are put in separate layers, because a label raster can
+    hold only one geometry per pixel. Geometries without pixels yield NaN.
+    """
+    from rasterio.features import rasterize
+    from rasterio.windows import Window
+    from rasterio.windows import transform as window_transform
+
+    transform = data.rio.set_spatial_dims(x_dim=x_dim, y_dim=y_dim).rio.transform(
+        recalc=True
+    )
+    height, width = data.sizes[y_dim], data.sizes[x_dim]
+
+    layers: list[np.ndarray] = []  # geometry position per pixel, -1 for none
+    for position, geom in enumerate(geoms):
+        if geom is None or geom.is_empty:
+            continue
+        x0, y0, x1, y1 = geom.bounds
+        cols, rows = zip(~transform * (x0, y0), ~transform * (x1, y1))
+        # One pixel of margin guards against rounding at the window edge.
+        col0 = max(int(np.floor(min(cols))) - 1, 0)
+        row0 = max(int(np.floor(min(rows))) - 1, 0)
+        col1 = min(int(np.ceil(max(cols))) + 1, width)
+        row1 = min(int(np.ceil(max(rows))) + 1, height)
+        if col0 >= col1 or row0 >= row1:
+            continue
+        inside = rasterize(
+            [geom],
+            out_shape=(row1 - row0, col1 - col0),
+            transform=window_transform(
+                Window(col0, row0, col1 - col0, row1 - row0), transform
+            ),
+            dtype="uint8",
+        ).astype(bool)
+        if not inside.any():
+            continue
+        window = (slice(row0, row1), slice(col0, col1))
+        for layer in layers:
+            if (layer[window][inside] < 0).all():
+                break
+        else:
+            layer = np.full((height, width), -1, dtype=np.int32)
+            layers.append(layer)
+        layer[window][inside] = position
+
+    if not layers:
+        template = data.isel({x_dim: 0, y_dim: 0}, drop=True)
+        return template.where(False).expand_dims(geometry=len(geoms))
+
+    parts = []
+    for layer in layers:
+        present = np.unique(layer)
+        labelled = data.assign_coords(geometry=((y_dim, x_dim), layer))
+        groups = labelled.groupby(
+            geometry=xr.groupers.UniqueGrouper(labels=present[present >= 0])
+        )
+        parts.append(getattr(groups, reducer)())
+    return xr.concat(parts, dim="geometry").reindex(geometry=np.arange(len(geoms)))
 
 
 # ---------------------------------------------------------------------------

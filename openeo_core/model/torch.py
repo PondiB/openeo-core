@@ -170,7 +170,8 @@ class TorchClassifierWrapper:
                 raise ValueError("No training sample has only finite feature values.")
             warnings.warn(
                 f"Ignoring {int((~finite).sum())} of {len(X)} training samples "
-                "with missing or infinite feature values.",
+                "with missing or infinite feature values. "
+                "Fill gaps before training to keep them.",
                 UserWarning,
                 stacklevel=2,
             )
@@ -232,7 +233,11 @@ class TorchClassifierWrapper:
                 )
 
     def predict(self, X: np.ndarray) -> np.ndarray:
-        """Return predicted class labels (mapped back to original values)."""
+        """Return predicted class labels (mapped back to original values).
+
+        Samples with missing or infinite feature values cannot be classified
+        and yield NaN, so the result has :attr:`prediction_dtype`.
+        """
         import torch
 
         if self._module is None or self._classes is None:
@@ -241,19 +246,35 @@ class TorchClassifierWrapper:
         self._module.to(self.device)
         self._module.eval()
 
-        all_preds: list[np.ndarray] = []
-        n = X.shape[0]
-        for i in range(0, n, self.batch_size):
-            batch = torch.tensor(
-                X[i : i + self.batch_size], dtype=torch.float32
-            ).to(self.device)
+        preds = np.full(X.shape[0], np.nan, dtype=self.prediction_dtype)
+        finite = np.flatnonzero(np.isfinite(X).all(axis=1))
+        if len(finite) < X.shape[0]:
+            # No count: this runs per dask block, and equal messages show once.
+            warnings.warn(
+                "Samples with missing or infinite feature values are predicted "
+                "as NaN. Fill gaps first, e.g. with array_interpolate_linear, "
+                "to classify them.",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        for i in range(0, len(finite), self.batch_size):
+            rows = finite[i : i + self.batch_size]
+            batch = torch.tensor(X[rows], dtype=torch.float32).to(self.device)
             with torch.no_grad():
                 logits = self._module(batch)
                 indices = np.asarray(logits.argmax(dim=-1).cpu().tolist())
-            all_preds.append(indices)
+            preds[rows] = self._classes[indices]
+        return preds
 
-        indices = np.concatenate(all_preds, axis=0)
-        return self._classes[indices]
+    @property
+    def prediction_dtype(self) -> np.dtype:
+        """Dtype of :meth:`predict`: the labels' dtype, widened to hold NaN."""
+        if self._classes is None:
+            raise RuntimeError("Model has not been fitted.")
+        if self._classes.dtype.kind in "biuf":
+            return np.result_type(self._classes.dtype, np.float32)
+        return np.dtype(object)
 
     def __deepcopy__(self, memo: dict) -> "TorchClassifierWrapper":
         """Support ``copy.deepcopy`` for the :func:`ml_fit` clone step."""
