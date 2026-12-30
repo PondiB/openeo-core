@@ -12,6 +12,7 @@ instead.
 
 from __future__ import annotations
 
+import warnings
 from abc import ABC
 from typing import Any, Protocol, runtime_checkable
 
@@ -19,6 +20,9 @@ import xarray as xr
 import planetary_computer
 import pystac_client
 import stackstac
+
+from openeo_core._temporal import parse_temporal_extent, to_utc_naive
+from openeo_core.exceptions import NoDataAvailable
 
 # ---------------------------------------------------------------------------
 # Protocol
@@ -34,7 +38,7 @@ class CollectionLoader(Protocol):
         collection_id: str,
         *,
         spatial_extent: dict | None = None,
-        temporal_extent: tuple[str, str] | None = None,
+        temporal_extent: tuple[str | None, str | None] | None = None,
         bands: list[str] | None = None,
         properties: dict | None = None,
         **kwargs: Any,
@@ -88,7 +92,7 @@ class BaseCollectionLoader(ABC):
         collection_id: str,
         *,
         spatial_extent: dict | None = None,
-        temporal_extent: tuple[str, str] | None = None,
+        temporal_extent: tuple[str | None, str | None] | None = None,
         bands: list[str] | None = None,
         properties: dict | None = None,
         **kwargs: Any,
@@ -104,7 +108,9 @@ class BaseCollectionLoader(ABC):
             an optional ``crs`` key (EPSG code as int, or WKT2 string).
             Defaults to ``4326`` (WGS 84) when omitted.
         temporal_extent : tuple[str, str] | None
-            ``(start_datetime, end_datetime)`` ISO-8601 strings.
+            Left-closed interval ``(start, end)`` of ISO-8601 strings: the
+            start is included, the end is excluded.  Either may be ``None``
+            for an open interval.  A date without a time means 00:00 UTC.
         bands : list[str] | None
             Asset / band names to include.  ``None`` loads all.  For Sentinel-2
             L2A on Planetary Computer (``B04``, ``B08``, …), common eo-style
@@ -112,13 +118,27 @@ class BaseCollectionLoader(ABC):
             present on the item.
         properties : dict | None
             Extra STAC query parameters (e.g. cloud cover filter).
+        max_items : int | None
+            Maximum number of STAC items to load (default 100).  A warning is
+            issued when the limit is reached; ``None`` removes it.
+
+        Raises
+        ------
+        NoDataAvailable
+            If no items match the given filters.
+        TemporalExtentEmpty
+            If the end of *temporal_extent* is not later than its start.
         """
+        start, end = None, None
+        if temporal_extent is not None:
+            start, end = parse_temporal_extent(temporal_extent)
+        max_items = kwargs.pop("max_items", 100)
 
         catalog = self._open_catalog()
 
         search_kwargs: dict[str, Any] = {
             "collections": [collection_id],
-            "max_items": kwargs.pop("max_items", 100),
+            "max_items": max_items,
         }
 
         # Extract the optional CRS from spatial_extent (openEO spec default: 4326).
@@ -143,16 +163,33 @@ class BaseCollectionLoader(ABC):
             else:
                 search_kwargs["bbox"] = _reproject_bbox(bbox_coords, extent_crs, 4326)
 
-        if temporal_extent is not None:
-            search_kwargs["datetime"] = "/".join(temporal_extent)
+        if start is not None or end is not None:
+            # Full timestamps, because pystac-client expands a bare end date
+            # to the end of that day.
+            search_kwargs["datetime"] = "/".join(
+                ".." if t is None else f"{t.isoformat()}Z" for t in (start, end)
+            )
 
         if properties:
             search_kwargs["query"] = properties
 
-        items = catalog.search(**search_kwargs).item_collection()
+        items = list(catalog.search(**search_kwargs).items())
+
+        if max_items is not None and len(items) >= max_items:
+            warnings.warn(
+                f"Loaded only the first {max_items} items of collection "
+                f"{collection_id!r}; more may match. Narrow the extents or raise "
+                "max_items (None for no limit).",
+                UserWarning,
+                stacklevel=2,
+            )
+
+        # STAC searches include the end of the interval, openEO excludes it.
+        if end is not None:
+            items = [item for item in items if _item_start(item) < end]
 
         if len(items) == 0:
-            raise ValueError(
+            raise NoDataAvailable(
                 f"No items found for collection {collection_id!r} with the "
                 f"given filters."
             )
@@ -285,7 +322,7 @@ def load_collection(
     collection_id: str,
     *,
     spatial_extent: dict | None = None,
-    temporal_extent: tuple[str, str] | None = None,
+    temporal_extent: tuple[str | None, str | None] | None = None,
     bands: list[str] | None = None,
     properties: dict | None = None,
     adapter: CollectionLoader | None = None,
@@ -342,6 +379,11 @@ _S2_COMMON_BAND_ALIASES: dict[str, str] = {
     "swir22": "B12",
     "b12": "B12",
 }
+
+
+def _item_start(item: Any) -> Any:
+    """Acquisition time of a STAC item, or the start of its time range."""
+    return to_utc_naive(item.datetime or item.properties["start_datetime"])
 
 
 def _item_asset_keys(item: Any) -> set[str]:

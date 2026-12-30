@@ -25,6 +25,10 @@ class ArrayNotLabeled(Exception):
     """A label was requested from an array that is not labeled."""
 
 
+class NoDataAvailable(ValueError):
+    """There is no data available for the given extents."""
+
+
 class TemporalExtentEmpty(Exception):
     """The temporal extent is empty because its end is not later than its start."""
 
