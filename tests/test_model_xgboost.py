@@ -8,7 +8,9 @@ from shapely.geometry import Point
 import pytest
 
 try:
-    import xgboost  # noqa: F401
+    from openeo_core.model.xgboost_backend import import_xgboost
+
+    import_xgboost()  # imports torch first on macOS, avoiding a deadlock
     _HAS_XGBOOST = True
 except Exception:
     _HAS_XGBOOST = False

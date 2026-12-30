@@ -354,7 +354,7 @@ def mlm_class_tempcnn(
         outputs=[ModelOutput(
             name="predictions",
             tasks=["classification"],
-            result=ResultStructure(shape=[-1], dim_order=["batch"], data_type="int64"),
+            result=ResultStructure(shape=[-1], dim_order=["batch"], data_type="float64"),
         )],
         estimator=estimator,
         backend="torch",
@@ -443,7 +443,7 @@ def mlm_class_lighttae(
         outputs=[ModelOutput(
             name="predictions",
             tasks=["classification"],
-            result=ResultStructure(shape=[-1], dim_order=["batch"], data_type="int64"),
+            result=ResultStructure(shape=[-1], dim_order=["batch"], data_type="float64"),
         )],
         estimator=estimator,
         backend="torch",
@@ -586,6 +586,9 @@ def ml_predict(
     RasterCube
         A data cube with a ``predictions`` dimension of type ``other``.
         For single-value predictions the label is ``"0"``.
+        TempCNN and LightTAE return NaN for pixels with missing or infinite
+        features; fill gaps beforehand (e.g. ``array_interpolate_linear``)
+        to classify them.
     """
     import dask.array as da_mod
     from openeo_core.ops.raster import stack_to_samples, unstack_from_samples
@@ -958,10 +961,12 @@ class Model:
 
 def _prediction_dtype(estimator: Any) -> np.dtype:
     """Dtype of an estimator's predictions: its labels' dtype, else float64."""
-    for attr in ("classes_", "_classes"):
-        classes = getattr(estimator, attr, None)
-        if isinstance(classes, np.ndarray):
-            return classes.dtype
+    declared = getattr(estimator, "prediction_dtype", None)
+    if isinstance(declared, np.dtype):
+        return declared
+    classes = getattr(estimator, "classes_", None)
+    if isinstance(classes, np.ndarray):
+        return classes.dtype
     return np.dtype(np.float64)
 
 
