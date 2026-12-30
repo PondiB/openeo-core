@@ -11,6 +11,8 @@ from typing import Any, Protocol, Union, runtime_checkable
 import geopandas as gpd
 import xarray as xr
 
+from openeo_core.exceptions import NoDataAvailable
+
 # ---------------------------------------------------------------------------
 # Protocol
 # ---------------------------------------------------------------------------
@@ -74,7 +76,7 @@ class DefaultStacLoader:
             ]
 
         if len(items) == 0:
-            raise ValueError("No STAC items matched the given filters.")
+            raise NoDataAvailable("No STAC items matched the given filters.")
 
         from openeo_core.io.collection import _detect_common_epsg
 

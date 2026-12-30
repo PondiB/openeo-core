@@ -77,7 +77,7 @@ from openeo_core import DataCube
 cube = DataCube.load_collection(
     "sentinel-2-l2a",
     spatial_extent={"west": 10.0, "south": 50.0, "east": 11.0, "north": 51.0},
-    temporal_extent=("2023-06-01", "2023-06-30"),
+    temporal_extent=("2023-06-01", "2023-07-01"),  # end is excluded
     bands=["red", "nir"],
 )
 

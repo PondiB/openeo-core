@@ -84,7 +84,8 @@ class DataCube:
             optional ``crs`` key (EPSG code as int, or WKT2 string;
             defaults to ``4326``).
         temporal_extent : tuple[str, str] | None
-            Temporal range ``("start", "end")`` in ISO-8601.
+            Left-closed interval ``(start, end)`` in ISO-8601; the end is
+            excluded.  Either may be ``None`` for an open interval.
         bands : list[str] | None
             Band / asset names to include.
         properties : dict | None

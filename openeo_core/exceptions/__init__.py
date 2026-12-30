@@ -15,6 +15,7 @@ from openeo_core.exceptions.general import (
     DimensionNotAvailable,
     IncompatibleDataCubes,
     KernelDimensionsUneven,
+    NoDataAvailable,
     TemporalExtentEmpty,
     UnitMismatch,
 )
@@ -31,6 +32,7 @@ __all__ = [
     "IncompatibleDataCubes",
     "KernelDimensionsUneven",
     "NirBandAmbiguous",
+    "NoDataAvailable",
     "RedBandAmbiguous",
     "TemporalExtentEmpty",
     "UnitMismatch",
