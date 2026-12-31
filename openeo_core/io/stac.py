@@ -11,7 +11,14 @@ from typing import Any, Protocol, Union, runtime_checkable
 import geopandas as gpd
 import xarray as xr
 
-from openeo_core._spatial import items_intersecting, mask_outside, parse_polygons
+from openeo_core._spatial import (
+    items_intersecting,
+    mask_outside,
+    parse_bbox,
+    parse_polygons,
+    transform_bbox,
+    transform_geometries,
+)
 from openeo_core.exceptions import NoDataAvailable
 
 # ---------------------------------------------------------------------------
@@ -61,8 +68,7 @@ class DefaultStacLoader:
         import stackstac
 
         polygons = parse_polygons(spatial_extent)
-        if polygons is not None:
-            spatial_extent = None  # below, this means a bounding box
+        bbox = parse_bbox(spatial_extent) if polygons is None else None
 
         items = self._resolve_items(source)
 
@@ -93,21 +99,19 @@ class DefaultStacLoader:
         if assets is not None:
             stack_kwargs["assets"] = assets
 
-        # Ensure a CRS is always set (items may store CRS per-asset only)
-        stack_kwargs.setdefault("epsg", _detect_common_epsg(items))
-
-        if spatial_extent is not None:
-            stack_kwargs.setdefault("bounds_latlon", [
-                spatial_extent["west"],
-                spatial_extent["south"],
-                spatial_extent["east"],
-                spatial_extent["north"],
-            ])
         stack_kwargs.update(kwargs)
+        # Extents are converted to the CRS of the data, not the other way round.
+        if stack_kwargs.get("epsg") is None:
+            stack_kwargs["epsg"] = _detect_common_epsg(items)
         if polygons is not None:
-            polygons = polygons.to_crs(stack_kwargs["epsg"])
-            if "bounds_latlon" not in kwargs:
-                stack_kwargs.setdefault("bounds", polygons.total_bounds.tolist())
+            polygons = transform_geometries(polygons, stack_kwargs["epsg"])
+            bounds = polygons.total_bounds.tolist()
+        elif bbox is not None:
+            bounds = transform_bbox(*bbox, stack_kwargs["epsg"])
+        else:
+            bounds = None
+        if bounds is not None and "bounds_latlon" not in kwargs:
+            stack_kwargs.setdefault("bounds", bounds)
 
         da: xr.DataArray = stackstac.stack(items, **stack_kwargs)
         if polygons is not None:
@@ -201,8 +205,9 @@ def load_stac(
     adapter : StacLoader | None
         Custom STAC loader.  Uses :class:`DefaultStacLoader` when *None*.
     spatial_extent : dict | GeoDataFrame | GeoSeries | None
-        Bounding box, or polygons as GeoJSON or a vector cube; pixels whose
-        centre is outside all polygons are set to no-data.
+        Bounding box (WGS 84 unless it has a ``crs``), or polygons as GeoJSON
+        or a vector cube; pixels whose centre is outside all polygons are set
+        to no-data.
     """
     loader = adapter or _default
     return loader.load_stac(

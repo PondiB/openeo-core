@@ -194,21 +194,26 @@ class DataCube:
         south: float,
         east: float,
         north: float,
+        crs: int | str = 4326,
         x_dim: str = "longitude",
         y_dim: str = "latitude",
     ) -> "DataCube":
-        """Filter data to a bounding box."""
+        """Filter data to a bounding box.
+
+        The box is converted from *crs* (EPSG code or WKT2 string, by default
+        WGS 84) to the CRS of the cube, if the cube has one.
+        """
         if self.is_raster:
             from openeo_core.ops.raster import filter_bbox as _fb
 
             return DataCube(
-                _fb(self._data, west=west, south=south, east=east, north=north, x_dim=x_dim, y_dim=y_dim)  # type: ignore[arg-type]
+                _fb(self._data, west=west, south=south, east=east, north=north, crs=crs, x_dim=x_dim, y_dim=y_dim)  # type: ignore[arg-type]
             )
         else:
             from openeo_core.ops.vector import filter_bbox as _fb_v
 
             return DataCube(
-                _fb_v(self._data, west=west, south=south, east=east, north=north)  # type: ignore[arg-type]
+                _fb_v(self._data, west=west, south=south, east=east, north=north, crs=crs)  # type: ignore[arg-type]
             )
 
     def filter_temporal(
