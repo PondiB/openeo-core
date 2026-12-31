@@ -11,6 +11,7 @@ from typing import Any, Protocol, Union, runtime_checkable
 import geopandas as gpd
 import xarray as xr
 
+from openeo_core._spatial import items_intersecting, mask_outside, parse_polygons
 from openeo_core.exceptions import NoDataAvailable
 
 # ---------------------------------------------------------------------------
@@ -27,7 +28,7 @@ class StacLoader(Protocol):
         source: str | dict,
         *,
         assets: list[str] | None = None,
-        spatial_extent: dict | None = None,
+        spatial_extent: dict | gpd.GeoDataFrame | gpd.GeoSeries | None = None,
         temporal_extent: tuple[str, str] | None = None,
         **kwargs: Any,
     ) -> Union[xr.DataArray, gpd.GeoDataFrame]:
@@ -52,12 +53,16 @@ class DefaultStacLoader:
         source: str | dict,
         *,
         assets: list[str] | None = None,
-        spatial_extent: dict | None = None,
+        spatial_extent: dict | gpd.GeoDataFrame | gpd.GeoSeries | None = None,
         temporal_extent: tuple[str, str] | None = None,
         **kwargs: Any,
     ) -> Union[xr.DataArray, gpd.GeoDataFrame]:
         import pystac
         import stackstac
+
+        polygons = parse_polygons(spatial_extent)
+        if polygons is not None:
+            spatial_extent = None  # below, this means a bounding box
 
         items = self._resolve_items(source)
 
@@ -75,12 +80,16 @@ class DefaultStacLoader:
                 and (t_end is None or to_utc_naive(it.datetime) < t_end)
             ]
 
+        if polygons is not None:
+            items = items_intersecting(items, polygons)
+
         if len(items) == 0:
             raise NoDataAvailable("No STAC items matched the given filters.")
 
         from openeo_core.io.collection import _detect_common_epsg
 
-        stack_kwargs: dict[str, Any] = {}
+        # The library treats coordinates as pixel centres.
+        stack_kwargs: dict[str, Any] = {"xy_coords": "center"}
         if assets is not None:
             stack_kwargs["assets"] = assets
 
@@ -95,8 +104,14 @@ class DefaultStacLoader:
                 spatial_extent["north"],
             ])
         stack_kwargs.update(kwargs)
+        if polygons is not None:
+            polygons = polygons.to_crs(stack_kwargs["epsg"])
+            if "bounds_latlon" not in kwargs:
+                stack_kwargs.setdefault("bounds", polygons.total_bounds.tolist())
 
         da: xr.DataArray = stackstac.stack(items, **stack_kwargs)
+        if polygons is not None:
+            da = mask_outside(da, polygons, stack_kwargs.get("fill_value", float("nan")))
 
         # Normalise dimension names.
         # stackstac produces: (time, band, y, x)
@@ -174,7 +189,7 @@ def load_stac(
     source: str | dict,
     *,
     assets: list[str] | None = None,
-    spatial_extent: dict | None = None,
+    spatial_extent: dict | gpd.GeoDataFrame | gpd.GeoSeries | None = None,
     temporal_extent: tuple[str, str] | None = None,
     adapter: StacLoader | None = None,
     **kwargs: Any,
@@ -185,6 +200,9 @@ def load_stac(
     ----------
     adapter : StacLoader | None
         Custom STAC loader.  Uses :class:`DefaultStacLoader` when *None*.
+    spatial_extent : dict | GeoDataFrame | GeoSeries | None
+        Bounding box, or polygons as GeoJSON or a vector cube; pixels whose
+        centre is outside all polygons are set to no-data.
     """
     loader = adapter or _default
     return loader.load_stac(
