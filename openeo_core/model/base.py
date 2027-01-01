@@ -615,6 +615,10 @@ def ml_predict(
     else:
         feat_dims = model._feature_dims
 
+    # openEO calls the temporal dimension "t", this library's loaders "time".
+    if isinstance(feat_dims, list) and "t" not in data.dims and "time" in data.dims:
+        feat_dims = ["time" if d == "t" else d for d in feat_dims]
+
     template = data
     stacked = stack_to_samples(data, feature_dim=feat_dims)
 

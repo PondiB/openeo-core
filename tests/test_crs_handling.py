@@ -38,9 +38,13 @@ def _wgs84(geom=box(*UTM_BOX)):
 # --- loaders ----------------------------------------------------------------
 
 
-@pytest.fixture(scope="module", params=["item", "asset"])
+@pytest.fixture(scope="module", params=["item", "asset", "code_only"])
 def item(request, tmp_path_factory):
-    """A STAC item with its projection on the item or only on the asset."""
+    """A STAC item with its projection on the item or only on the asset.
+
+    ``code_only`` is how Planetary Computer publishes Sentinel-2: ``proj:code``
+    on the item, the grid on the asset, and no ``proj:epsg``.
+    """
     path = tmp_path_factory.mktemp("stac") / "a.tif"
     with rasterio.open(
         path, "w", driver="GTiff", height=SIZE, width=SIZE, count=1,
@@ -52,14 +56,17 @@ def item(request, tmp_path_factory):
         "proj:code": "EPSG:32632", "proj:epsg": 32632, "proj:shape": [SIZE, SIZE],
         "proj:transform": [10, 0, X0, 0, -10, Y1],
     }
-    on_item = request.param == "item"
+    on_item, on_asset = (proj, {}) if request.param == "item" else ({}, proj)
+    if request.param == "code_only":
+        del proj["proj:epsg"]
+        on_item = {"proj:code": proj.pop("proj:code")}
     result = pystac.Item(
         "a", mapping(footprint), list(footprint.bounds),
-        dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), proj if on_item else {},
+        dt.datetime(2023, 1, 1, tzinfo=dt.timezone.utc), on_item,
     )
     result.add_asset("B04", pystac.Asset(
         str(path), media_type="image/tiff; application=geotiff",
-        extra_fields={} if on_item else proj,
+        extra_fields=on_asset,
     ))
     return result
 

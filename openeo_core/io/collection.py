@@ -222,6 +222,7 @@ class BaseCollectionLoader(ABC):
         if bounds is not None and "bounds_latlon" not in kwargs:
             stack_kwargs.setdefault("bounds", bounds)
 
+        _add_proj_epsg(items)
         da: xr.DataArray = stackstac.stack(items, **stack_kwargs)
         if polygons is not None:
             da = mask_outside(da, polygons, stack_kwargs.get("fill_value", float("nan")))
@@ -445,6 +446,22 @@ def _detect_common_epsg(items: list) -> int:
         codes |= found
     # Several CRSs (e.g. UTM zones) or none: use WGS 84.
     return codes.pop() if len(codes) == 1 else 4326
+
+
+def _add_proj_epsg(items: list) -> None:
+    """Set ``proj:epsg`` on items and assets that only have ``proj:code``.
+
+    stackstac reads only the older ``proj:epsg``.  Without it, it guesses the
+    pixel size from the lat/lon footprint (e.g. 10.1 m instead of 10 m).
+    """
+    for item in items:
+        fields = [getattr(item, "properties", {})]
+        for asset in (getattr(item, "assets", None) or {}).values():
+            fields.append(getattr(asset, "extra_fields", {}))
+        for properties in fields:
+            codes = _epsg_codes(properties)
+            if properties.get("proj:epsg") is None and codes:
+                properties["proj:epsg"] = codes.pop()
 
 
 def _epsg_codes(properties: dict) -> set[int]:
