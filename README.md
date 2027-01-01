@@ -84,7 +84,7 @@ cube = DataCube.load_collection(
 # Fluent chaining
 result = (
     cube
-    .filter_bbox(west=10.2, south=50.2, east=10.8, north=50.8)
+    .filter_bbox(west=10.2, south=50.2, east=10.8, north=50.8)  # WGS 84 unless crs=...
     .filter_temporal(extent=("2023-06-10", "2023-06-20"))
     .ndvi(nir="nir", red="red")
     .compute()

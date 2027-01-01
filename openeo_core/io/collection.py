@@ -22,7 +22,14 @@ import planetary_computer
 import pystac_client
 import stackstac
 
-from openeo_core._spatial import items_intersecting, mask_outside, parse_polygons
+from openeo_core._spatial import (
+    items_intersecting,
+    mask_outside,
+    parse_bbox,
+    parse_polygons,
+    transform_bbox,
+    transform_geometries,
+)
 from openeo_core._temporal import parse_temporal_extent, to_utc_naive
 from openeo_core.exceptions import NoDataAvailable
 
@@ -108,7 +115,9 @@ class BaseCollectionLoader(ABC):
         spatial_extent : dict | GeoDataFrame | GeoSeries | None
             Bounding box as ``{west, south, east, north}``.  May include
             an optional ``crs`` key (EPSG code as int, or WKT2 string).
-            Defaults to ``4326`` (WGS 84) when omitted.
+            Defaults to ``4326`` (WGS 84) when omitted.  The box is converted
+            to the CRS of the data; use the ``epsg`` option to get another
+            output CRS.
 
             Alternatively polygons, as GeoJSON or a vector cube.  The result
             covers their bounding box in the collection's own CRS, and pixels
@@ -140,8 +149,7 @@ class BaseCollectionLoader(ABC):
             start, end = parse_temporal_extent(temporal_extent)
         max_items = kwargs.pop("max_items", 100)
         polygons = parse_polygons(spatial_extent)
-        if polygons is not None:
-            spatial_extent = None  # below, this means a bounding box
+        bbox = parse_bbox(spatial_extent) if polygons is None else None
 
         catalog = self._open_catalog()
 
@@ -150,30 +158,13 @@ class BaseCollectionLoader(ABC):
             "max_items": max_items,
         }
 
-        # Extract the optional CRS from spatial_extent (openEO spec default: 4326).
-        # Track whether the user explicitly provided a CRS so we can honour it
-        # even when it equals the default (4326).
-        extent_crs: int | str = 4326
-        user_specified_crs = False
-        if spatial_extent is not None and "crs" in spatial_extent:
-            extent_crs = spatial_extent["crs"]
-            user_specified_crs = True
-
-        if spatial_extent is not None:
-            bbox_coords = [
-                spatial_extent["west"],
-                spatial_extent["south"],
-                spatial_extent["east"],
-                spatial_extent["north"],
-            ]
-            # pystac-client search always expects WGS 84 bbox
-            if _is_epsg_4326(extent_crs):
-                search_kwargs["bbox"] = bbox_coords
-            else:
-                search_kwargs["bbox"] = _reproject_bbox(bbox_coords, extent_crs, 4326)
-
+        # STAC searches take WGS 84.
         if polygons is not None:
-            search_kwargs["bbox"] = polygons.to_crs(4326).total_bounds.tolist()
+            search_kwargs["bbox"] = (
+                transform_geometries(polygons, 4326).total_bounds.tolist()
+            )
+        elif bbox is not None:
+            search_kwargs["bbox"] = transform_bbox(*bbox, 4326)
 
         if start is not None or end is not None:
             # Full timestamps, because pystac-client expands a bare end date
@@ -217,32 +208,19 @@ class BaseCollectionLoader(ABC):
                 items[0], bands
             )
 
-        # Determine the output EPSG for stacking.
-        # If the user explicitly specified a CRS via spatial_extent, honour it
-        # (even when it's 4326); otherwise auto-detect from STAC item properties.
-        if user_specified_crs and isinstance(extent_crs, int):
-            stack_kwargs.setdefault("epsg", extent_crs)
-        else:
-            detected_epsg = _detect_common_epsg(items)
-            stack_kwargs.setdefault("epsg", detected_epsg)
-
-        if spatial_extent is not None:
-            bbox_coords = [
-                spatial_extent["west"],
-                spatial_extent["south"],
-                spatial_extent["east"],
-                spatial_extent["north"],
-            ]
-            if _is_epsg_4326(extent_crs):
-                stack_kwargs.setdefault("bounds_latlon", bbox_coords)
-            else:
-                stack_kwargs.setdefault("bounds", bbox_coords)
-
         stack_kwargs.update(kwargs)
+        # Extents are converted to the CRS of the data, not the other way round.
+        if stack_kwargs.get("epsg") is None:
+            stack_kwargs["epsg"] = _detect_common_epsg(items)
         if polygons is not None:
-            polygons = polygons.to_crs(stack_kwargs["epsg"])
-            if "bounds_latlon" not in kwargs:
-                stack_kwargs.setdefault("bounds", polygons.total_bounds.tolist())
+            polygons = transform_geometries(polygons, stack_kwargs["epsg"])
+            bounds = polygons.total_bounds.tolist()
+        elif bbox is not None:
+            bounds = transform_bbox(*bbox, stack_kwargs["epsg"])
+        else:
+            bounds = None
+        if bounds is not None and "bounds_latlon" not in kwargs:
+            stack_kwargs.setdefault("bounds", bounds)
 
         da: xr.DataArray = stackstac.stack(items, **stack_kwargs)
         if polygons is not None:
@@ -452,61 +430,29 @@ def _resolve_band_assets_for_stackstac(item: Any, bands: list[str]) -> list[str]
     return out
 
 
-def _is_epsg_4326(crs: int | str) -> bool:
-    """Return True if *crs* represents EPSG:4326 (WGS 84)."""
-    if isinstance(crs, int):
-        return crs == 4326
-    if isinstance(crs, str):
-        return crs.upper() in ("EPSG:4326", "4326")
-    return False
-
-
-def _reproject_bbox(
-    bbox: list[float],
-    src_crs: int | str,
-    dst_crs: int | str,
-) -> list[float]:
-    """Reproject a ``[west, south, east, north]`` bbox between CRS.
-
-    Uses pyproj's ``Transformer``.  Handles axis-order differences by
-    using the ``always_xy=True`` flag.
-    """
-    from pyproj import Transformer
-
-    src = f"EPSG:{src_crs}" if isinstance(src_crs, int) else src_crs
-    dst = f"EPSG:{dst_crs}" if isinstance(dst_crs, int) else dst_crs
-    transformer = Transformer.from_crs(src, dst, always_xy=True)
-
-    west, south, east, north = bbox
-    # Transform corners and take envelope
-    xs, ys = transformer.transform([west, east, west, east], [south, south, north, north])
-    return [min(xs), min(ys), max(xs), max(ys)]
-
-
 def _detect_common_epsg(items: list) -> int:
-    """Try to find a common EPSG code across STAC items.
+    """Return the EPSG code shared by all STAC items, else ``4326`` (WGS 84).
 
-    Looks at ``proj:code`` / ``proj:epsg`` in item properties.
-    If all items share the same CRS, return that EPSG code;
-    otherwise fall back to ``4326`` (WGS 84).
+    Uses ``proj:code`` / ``proj:epsg`` of the item, or of its assets if the
+    item itself has neither.
     """
     codes: set[int] = set()
     for item in items:
-        props = item.properties if hasattr(item, "properties") else {}
-        # proj:code is e.g. "EPSG:32632"
-        code_str = props.get("proj:code", "")
-        if code_str and code_str.upper().startswith("EPSG:"):
-            try:
-                codes.add(int(code_str.split(":")[1]))
-            except (ValueError, IndexError):
-                # Ignore malformed proj:code values; rely on proj:epsg or fallback CRS.
-                pass
-        # proj:epsg is a direct integer
-        epsg = props.get("proj:epsg")
-        if isinstance(epsg, int):
-            codes.add(epsg)
+        found = _epsg_codes(getattr(item, "properties", {}))
+        if not found:
+            for asset in (getattr(item, "assets", None) or {}).values():
+                found |= _epsg_codes(getattr(asset, "extra_fields", {}))
+        codes |= found
+    # Several CRSs (e.g. UTM zones) or none: use WGS 84.
+    return codes.pop() if len(codes) == 1 else 4326
 
-    if len(codes) == 1:
-        return codes.pop()
-    # Multiple CRS zones or none detected → use WGS 84
-    return 4326
+
+def _epsg_codes(properties: dict) -> set[int]:
+    codes: set[int] = set()
+    authority, _, code = str(properties.get("proj:code") or "").partition(":")
+    if authority.upper() == "EPSG" and code.isdigit():
+        codes.add(int(code))
+    epsg = properties.get("proj:epsg")
+    if isinstance(epsg, int):
+        codes.add(epsg)
+    return codes

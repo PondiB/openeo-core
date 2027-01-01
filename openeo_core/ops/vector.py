@@ -12,6 +12,7 @@ import xarray as xr
 import dask_geopandas
 import xvec  # noqa: F401
 
+from openeo_core._spatial import transform_bbox
 from openeo_core.exceptions import (
     DimensionLabelCountMismatch,
     DimensionNotAvailable,
@@ -67,7 +68,10 @@ def vector_buffer(
         _assert_metre_crs(crs)
         geom_values = geometries.coords[coord_name].values
         buffered = [g.buffer(distance) if not g.is_empty else g for g in geom_values]
-        return geometries.assign_coords({coord_name: buffered})
+        # assign_coords replaces the geometry index, which holds the CRS.
+        return geometries.assign_coords({coord_name: buffered}).xvec.set_geom_indexes(
+            coord_name, crs=crs
+        )
 
     # --- xarray without xvec ---
     if isinstance(geometries, (xr.DataArray, xr.Dataset)):
@@ -146,7 +150,9 @@ def vector_reproject(
             from shapely.ops import transform as shapely_transform
 
             reprojected = [shapely_transform(transformer.transform, g) for g in geom_values]
-            data = data.assign_coords({coord_name: reprojected})
+            data = data.assign_coords({coord_name: reprojected}).xvec.set_geom_indexes(
+                coord_name, crs=target_crs
+            )
         return data
 
     # --- xarray without xvec ---
@@ -184,13 +190,25 @@ def filter_bbox(
     south: float,
     east: float,
     north: float,
+    crs: int | str = 4326,
 ) -> VectorCube:
     """Keep geometries whose bounding box is fully inside the extent.
 
     Supports GeoDataFrame, dask GeoDataFrame, and xarray DataArray/Dataset
-    with xvec geometry coordinates.
+    with xvec geometry coordinates.  The extent is converted from *crs* to the
+    CRS of *data*; if that is unknown, the coordinates are used unchanged.
     """
     from shapely.geometry import box
+
+    if isinstance(data, (xr.DataArray, xr.Dataset)):
+        name = _first_geom_coord_name(data) if _has_xvec_geometry(data) else None
+        data_crs = _xvec_crs(data, name) if name is not None else None
+    else:
+        data_crs = getattr(data, "crs", None)
+    if data_crs is not None:
+        west, south, east, north = transform_bbox(
+            (west, south, east, north), crs, data_crs
+        )
 
     bbox = box(west, south, east, north)
 
@@ -432,7 +450,7 @@ def _first_geom_coord_name(obj: xr.DataArray | xr.Dataset) -> str | None:
 def _xvec_crs(obj: xr.DataArray | xr.Dataset, coord_name: str) -> pyproj.CRS | None:
     """Extract the CRS from an xvec geometry coordinate."""
     try:
-        idx = obj.indexes[coord_name]
+        idx = obj.xindexes[coord_name]
         if hasattr(idx, "crs"):
             return idx.crs
     except (KeyError, AttributeError):

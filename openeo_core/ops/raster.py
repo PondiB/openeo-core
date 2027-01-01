@@ -9,6 +9,12 @@ import numpy as np
 import pandas as pd
 import xarray as xr
 
+from openeo_core._spatial import (
+    cube_crs,
+    geojson_crs,
+    transform_bbox,
+    transform_geometries,
+)
 from openeo_core._temporal import parse_temporal_extent
 from openeo_core.exceptions import (
     BandExists,
@@ -144,13 +150,29 @@ def filter_bbox(
     south: float,
     east: float,
     north: float,
+    crs: int | str = 4326,
     x_dim: str = "longitude",
     y_dim: str = "latitude",
 ) -> RasterCube:
     """Restrict a raster cube to a bounding box.
 
     Uses xarray label-based selection; assumes monotonic spatial coords.
+
+    Parameters
+    ----------
+    west, south, east, north : float
+        The bounding box.
+    crs : int | str
+        CRS of the bounding box as EPSG code or WKT2 string.  The box is
+        converted to the CRS of *data*; if that is unknown, the coordinates
+        are used unchanged.
     """
+    data_crs = cube_crs(data)
+    if data_crs is not None:
+        west, south, east, north = transform_bbox(
+            (west, south, east, north), crs, data_crs
+        )
+
     # Handle both ascending and descending y-axes
     y_coords = data.coords[y_dim].values
     if y_coords[0] < y_coords[-1]:
@@ -277,26 +299,10 @@ def aggregate_spatial(
             else None
         )
 
-    import rioxarray  # noqa: F401  (registers the .rio accessor)
-
     # Align CRS: geometries must match raster CRS for zonal_stats
-    data_crs = None
-    if hasattr(data, "rio") and data.rio.crs is not None:
-        data_crs = str(data.rio.crs)
-    if data_crs is None:
-        try:
-            import stackstac
-            data_epsg = stackstac.array_epsg(data, default=None)
-            if data_epsg is not None:
-                data_crs = f"EPSG:{data_epsg}"
-        except Exception:
-            # Best-effort CRS detection via optional stackstac; on any failure,
-            # fall back to leaving ``data_crs`` as None and continue without it.
-            pass
+    data_crs = cube_crs(data)
     if data_crs is not None and geoms.crs is not None:
-        geoms_crs = str(geoms.crs)
-        if geoms_crs != data_crs:
-            geoms = geoms.to_crs(data_crs)
+        geoms = transform_geometries(geoms, data_crs)
         # Filter to geometries that intersect raster bounds using the
         # spatial index (R-tree) for fast candidate pruning instead of a
         # brute-force check against every geometry.
@@ -661,7 +667,7 @@ def resample_spatial(
 
     # If data doesn't have a CRS yet, assume EPSG:4326
     if data.rio.crs is None:
-        data = data.rio.write_crs("EPSG:4326")
+        data = data.rio.write_crs(cube_crs(data) or "EPSG:4326")
 
     # Resolve target resolution
     if isinstance(resolution, (int, float)) and resolution > 0:
@@ -753,10 +759,7 @@ def _resample_nd(
         },
     )
     flat_da = flat_da.rio.set_spatial_dims(x_dim=x_dim, y_dim=y_dim)
-    if data.rio.crs is not None:
-        flat_da = flat_da.rio.write_crs(data.rio.crs)
-    else:
-        flat_da = flat_da.rio.write_crs("EPSG:4326")
+    flat_da = flat_da.rio.write_crs(cube_crs(data) or "EPSG:4326")
 
     # Reproject / resample
     if projection is not None:
@@ -1499,7 +1502,9 @@ def mask_polygon(
     data : RasterCube
         Input raster data cube with spatial dimensions.
     mask_geom : GeoJSON dict | GeoDataFrame | shapely geometry
-        One or more polygons defining the mask region.
+        One or more polygons defining the mask region.  They are converted
+        to the CRS of *data* if both are known; GeoJSON is WGS 84.  Shapely
+        geometries have no CRS and must use the coordinates of *data*.
     replacement : float | bool | str | None
         Value for masked pixels.  ``None`` uses ``NaN``.
     inside : bool
@@ -1526,8 +1531,20 @@ def mask_polygon(
 
     fill_value: float | bool | str = np.nan if replacement is None else replacement
 
-    # --- Normalise mask_geom into a list of shapely geometries ---
+    # --- Normalise mask_geom into shapely geometries in the CRS of the data ---
     geometries = _extract_geometries(mask_geom, shape)
+    mask_crs = (
+        geojson_crs(mask_geom)
+        if isinstance(mask_geom, dict)
+        else getattr(mask_geom, "crs", None)
+    )
+    data_crs = cube_crs(data)
+    if mask_crs is not None and data_crs is not None:
+        import geopandas as gpd
+
+        geometries = list(
+            transform_geometries(gpd.GeoSeries(geometries, crs=mask_crs), data_crs)
+        )
 
     x_coords = data.coords[x_dim].values
     y_coords = data.coords[y_dim].values
