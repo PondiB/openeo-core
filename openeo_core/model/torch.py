@@ -258,8 +258,11 @@ class TorchClassifierWrapper:
                 stacklevel=2,
             )
 
-        for i in range(0, len(finite), self.batch_size):
-            rows = finite[i : i + self.batch_size]
+        # The training batch size is often small, which is slow for whole maps.
+        # In eval mode the batch size does not affect the predictions.
+        size = max(self.batch_size, 512)
+        for i in range(0, len(finite), size):
+            rows = finite[i : i + size]
             batch = torch.tensor(X[rows], dtype=torch.float32).to(self.device)
             with torch.no_grad():
                 logits = self._module(batch)
