@@ -31,6 +31,7 @@ A convenience ``Model`` class is also available for a fluent style::
 from __future__ import annotations
 
 import json
+import re
 import warnings
 from pathlib import Path
 from typing import Any, Union
@@ -305,6 +306,12 @@ def mlm_class_tempcnn(
     dimension : list[str] | None
         Cube dimensions that form the feature vector at prediction time.
         Defaults to ``["bands", "t"]``.
+
+    Notes
+    -----
+    The network convolves over time with the bands as channels if the training
+    columns are named ``<band>_<time>`` (e.g. ``red_2017-06``), as returned by
+    ``aggregate_spatial``.  Otherwise all features form a single series.
     """
     from openeo_core.model.torch import build_tempcnn_estimator
 
@@ -506,6 +513,8 @@ def ml_fit(
 
     # Clone the model so we don't mutate the original
     trained = _clone_model(model)
+    if trained.architecture == "TempCNN":
+        trained._estimator._module_kwargs["layout"] = _band_time_layout(feature_cols)
     trained._estimator.fit(X, y)
     trained._trained = True
     trained._n_features = X.shape[1]
@@ -972,6 +981,27 @@ def _prediction_dtype(estimator: Any) -> np.dtype:
     if isinstance(classes, np.ndarray):
         return classes.dtype
     return np.dtype(np.float64)
+
+
+def _band_time_layout(feature_names: list[str]) -> list[list[int]] | None:
+    """Positions of ``<band>_<time>`` features, one row per band.
+
+    Returns None unless the names cover every combination of their bands and
+    at least two times.  Times start with a year, as in ``aggregate_spatial``.
+    """
+    positions: dict[tuple[str, str], int] = {}
+    for i, name in enumerate(feature_names):
+        match = re.fullmatch(r"(.+)_(\d{4}(?:-.*)?)", str(name))
+        if match is None:
+            return None
+        positions[match[1], match[2]] = i
+    bands = list(dict.fromkeys(band for band, _ in positions))
+    times = list(dict.fromkeys(time for _, time in positions))
+    if len(times) < 2 or len(positions) != len(feature_names) or (
+        len(bands) * len(times) != len(positions)
+    ):
+        return None
+    return [[positions[band, time] for time in times] for band in bands]
 
 
 def _align_features_to_training(

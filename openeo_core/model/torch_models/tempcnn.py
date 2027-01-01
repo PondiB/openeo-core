@@ -33,6 +33,11 @@ class TempCNN(nn.Module):
         Number of units in the fully-connected hidden layer.
     dense_layer_dropout_rate : float
         Dropout rate for the dense hidden layer.
+    layout : list[list[int]] | None
+        Position of each feature in the input, as one row per band with one
+        entry per time step.  The bands are then the input channels of
+        convolutions over time, as in the paper.  Without it, the features
+        are treated as a single series.
     """
 
     def __init__(
@@ -44,6 +49,7 @@ class TempCNN(nn.Module):
         cnn_dropout_rates: list[float] | None = None,
         dense_layer_nodes: int = 256,
         dense_layer_dropout_rate: float = 0.5,
+        layout: list[list[int]] | None = None,
     ) -> None:
         super().__init__()
 
@@ -61,7 +67,8 @@ class TempCNN(nn.Module):
             )
 
         blocks: list[nn.Module] = []
-        in_channels = 1
+        self.layout = layout
+        in_channels, length = (len(layout), len(layout[0])) if layout else (1, 0)
         for i in range(n_conv):
             blocks.append(
                 nn.Conv1d(
@@ -75,11 +82,12 @@ class TempCNN(nn.Module):
             blocks.append(nn.ReLU(inplace=True))
             blocks.append(nn.Dropout(cnn_dropout_rates[i]))
             in_channels = cnn_layers[i]
+            length += 1 - cnn_kernels[i] % 2  # even kernels add a step
 
         self.conv = nn.Sequential(*blocks)
         self.pool = nn.AdaptiveAvgPool1d(1)
         self.head = nn.Sequential(
-            nn.Linear(cnn_layers[-1], dense_layer_nodes),
+            nn.Linear(cnn_layers[-1] * (length if layout else 1), dense_layer_nodes),
             nn.ReLU(inplace=True),
             nn.Dropout(dense_layer_dropout_rate),
             nn.Linear(dense_layer_nodes, n_classes),
@@ -92,8 +100,14 @@ class TempCNN(nn.Module):
         ----------
         x : Tensor
             Shape ``(batch, n_features)``. Reshaped internally to
-            ``(batch, 1, n_features)`` for the 1-D convolution.
+            ``(batch, n_bands, n_times)`` with a ``layout``, else to
+            ``(batch, 1, n_features)``, for the 1-D convolution.
         """
+        # Models saved by earlier versions have no layout attribute.
+        layout = getattr(self, "layout", None)
+        if layout:
+            x = self.conv(x[:, torch.tensor(layout, device=x.device)])
+            return self.head(x.flatten(1))
         if x.ndim == 2:
             x = x.unsqueeze(1)  # (B, 1, T)
         x = self.conv(x)
