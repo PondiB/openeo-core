@@ -190,3 +190,15 @@ def test_all_pixels_missing():
     model, cube = _trained("mlm_class_lighttae", [1, 2])
     with pytest.warns(UserWarning, match="Fill gaps first"):
         assert ml_predict(cube * np.nan, model).isnull().all()
+
+
+@pytest.mark.parametrize("factory", ["mlm_class_tempcnn", "mlm_class_lighttae"])
+def test_default_dimensions_fit_cubes_from_the_loaders(factory):
+    """The default dimension is "t", but the loaders call it "time"."""
+    from openeo_core.model.base import ml_predict
+
+    model, cube = _trained(factory, [1, 2])
+    expected = ml_predict(cube, model)
+    model._feature_dims = ["bands", "t"]
+    xr.testing.assert_identical(ml_predict(cube, model), expected)
+    xr.testing.assert_identical(ml_predict(cube.rename(time="t"), model), expected)

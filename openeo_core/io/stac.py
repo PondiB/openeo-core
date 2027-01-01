@@ -92,7 +92,7 @@ class DefaultStacLoader:
         if len(items) == 0:
             raise NoDataAvailable("No STAC items matched the given filters.")
 
-        from openeo_core.io.collection import _detect_common_epsg
+        from openeo_core.io.collection import _add_proj_epsg, _detect_common_epsg
 
         # The library treats coordinates as pixel centres.
         stack_kwargs: dict[str, Any] = {"xy_coords": "center"}
@@ -113,6 +113,7 @@ class DefaultStacLoader:
         if bounds is not None and "bounds_latlon" not in kwargs:
             stack_kwargs.setdefault("bounds", bounds)
 
+        _add_proj_epsg(items)
         da: xr.DataArray = stackstac.stack(items, **stack_kwargs)
         if polygons is not None:
             da = mask_outside(da, polygons, stack_kwargs.get("fill_value", float("nan")))

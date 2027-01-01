@@ -122,16 +122,27 @@ def ndvi(
 
     if target_band is not None:
         result = result.expand_dims({bands_dim: [target_band]})
-        # Use coords="minimal" + join="override" so that extra
-        # metadata coordinates (e.g. STAC 'title' on bands) that
-        # exist on `data` but not on the computed `result` don't
-        # cause a concat error.
+        # Other coordinates along the bands dimension (e.g. STAC 'title' or
+        # 'gsd') have no value for the new band.  xr.concat fails on them, so
+        # re-attach them afterwards, with None or NaN for the new band.
+        band_metadata = {
+            name: coord.variable
+            for name, coord in data.coords.items()
+            if name != bands_dim and bands_dim in coord.dims
+        }
         result = xr.concat(
-            [data, result],
+            [data.drop_vars(list(band_metadata)), result],
             dim=bands_dim,
             coords="minimal",
             join="override",
         )
+        for name, var in band_metadata.items():
+            numeric = np.issubdtype(var.dtype, np.number)
+            values = var.values.astype(float if numeric else object)
+            axis = var.dims.index(bands_dim)
+            pad = [(0, int(i == axis)) for i in range(var.ndim)]
+            values = np.pad(values, pad, constant_values=np.nan if numeric else None)
+            result = result.assign_coords({name: (var.dims, values)})
     else:
         result.name = "ndvi"
 
