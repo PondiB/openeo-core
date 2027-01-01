@@ -193,6 +193,8 @@ class TorchClassifierWrapper:
 
         X_t = torch.tensor(X, dtype=torch.float32)
         y_t = torch.tensor(y_mapped, dtype=torch.long)
+        if hasattr(self._module, "fit_scaling"):
+            self._module.fit_scaling(X_t.to(self.device))
 
         ds = TensorDataset(X_t, y_t)
         loader = DataLoader(ds, batch_size=self.batch_size, shuffle=True)

@@ -4,8 +4,8 @@ Based on Garnot & Landrieu (2020): "Lightweight Temporal Self-attention
 for Classifying Satellite Images Time Series."
 https://doi.org/10.1007/978-3-030-65742-0_12
 
-The encoder maps a 1-D feature sequence through:
-  1. A linear input projection,
+The encoder maps a time series of band values through:
+  1. Standardisation and a linear projection of the bands,
   2. Learned positional encoding,
   3. A stack of lightweight multi-head self-attention layers,
   4. Global mean pooling → MLP classification head.
@@ -85,6 +85,10 @@ class LightTAE(nn.Module):
         Number of stacked attention layers.
     dropout : float
         Dropout probability throughout the network.
+    layout : list[list[int]] | None
+        Position of each feature in the input, as one row per band with one
+        entry per time step.  Each time step is then one element of the
+        sequence, as in the paper.  Without it, each feature is.
     """
 
     def __init__(
@@ -95,14 +99,21 @@ class LightTAE(nn.Module):
         n_heads: int = 4,
         n_layers: int = 2,
         dropout: float = 0.1,
+        layout: list[list[int]] | None = None,
     ) -> None:
         super().__init__()
 
-        self.input_proj = nn.Linear(1, d_model)
+        self.layout = layout
+        n_channels, length = (
+            (len(layout), len(layout[0])) if layout else (1, n_features)
+        )
+        self.register_buffer("input_mean", torch.zeros(n_features))
+        self.register_buffer("input_std", torch.ones(n_features))
+        self.input_proj = nn.Linear(n_channels, d_model)
 
         # Mean pooling ignores order, so this encoding is all that tells the
-        # features apart.  It must not start out tiny next to the projection.
-        self.pos_enc = nn.Parameter(torch.randn(1, n_features, d_model))
+        # steps apart.  It must not start out tiny next to the projection.
+        self.pos_enc = nn.Parameter(torch.randn(1, length, d_model))
 
         self.layers = nn.ModuleList(
             [_LightAttentionLayer(d_model, n_heads, dropout) for _ in range(n_layers)]
@@ -116,15 +127,33 @@ class LightTAE(nn.Module):
             nn.Linear(d_model, n_classes),
         )
 
+    def fit_scaling(self, x: torch.Tensor) -> None:
+        """Standardise inputs with the mean and deviation of these samples.
+
+        Attention does not train well on values in the thousands, such as
+        unscaled reflectances.
+        """
+        mean, std = x.mean(dim=0), x.std(dim=0, unbiased=False)
+        self.input_mean.copy_(mean)
+        # Leave (nearly) constant features unscaled
+        self.input_std.copy_(torch.where(std > 1e-6 * mean.abs(), std, 1.0))
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         """Forward pass.
 
         Parameters
         ----------
         x : Tensor
-            Shape ``(batch, n_features)``. Each feature value is treated
-            as one element in a temporal sequence.
+            Shape ``(batch, n_features)``. Reshaped internally to
+            ``(batch, n_times, n_bands)`` with a ``layout``, else to
+            ``(batch, n_features, 1)``.
         """
+        # Models saved by earlier versions have neither scaling nor layout.
+        if hasattr(self, "input_mean"):
+            x = (x - self.input_mean) / self.input_std
+        layout = getattr(self, "layout", None)
+        if layout:
+            x = x[:, torch.tensor(layout, device=x.device)].transpose(1, 2)
         if x.ndim == 2:
             x = x.unsqueeze(-1)  # (B, T, 1)
         x = self.input_proj(x)  # (B, T, d_model)

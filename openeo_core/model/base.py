@@ -410,6 +410,13 @@ def mlm_class_lighttae(
     dimension : list[str] | None
         Cube dimensions that form the feature vector at prediction time.
         Defaults to ``["bands", "t"]``.
+
+    Notes
+    -----
+    Inputs are standardised with the statistics of the training samples.
+    The network attends over time if the training columns are named
+    ``<band>_<time>`` (e.g. ``red_2017-06``), as returned by
+    ``aggregate_spatial``.  Otherwise it attends over the single features.
     """
     from openeo_core.model.torch import build_lighttae_estimator
 
@@ -513,7 +520,7 @@ def ml_fit(
 
     # Clone the model so we don't mutate the original
     trained = _clone_model(model)
-    if trained.architecture == "TempCNN":
+    if trained.architecture in ("TempCNN", "LightTAE"):
         trained._estimator._module_kwargs["layout"] = _band_time_layout(feature_cols)
     trained._estimator.fit(X, y)
     trained._trained = True
